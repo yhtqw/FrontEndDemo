@@ -1,0 +1,28 @@
+name: direct_barcode
+description: direct barcode
+publish_to: none
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.0
+  flutter: '>=3.50.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: 1.1.0
+  jni: 1.1.2
+  objective_c: 9.6.4
+  path_provider: 2.1.5
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: 6.0.0
+  ffigen: 23.0.0
+  jnigen: 1.0.1
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/barcode.png
