@@ -1,0 +1,423 @@
+<template>
+  <view class="page">
+    <scroll-view class="body" direction="vertical" :show-scrollbar="false">
+      <view class="content">
+        <text class="heading">验证你的手机号</text>
+        <view class="card">
+          <view ref="action" class="card-action" @click="editPhone">
+            <text class="action-text">更换号码</text>
+          </view>
+          <view class="card-front" :style="cardStyle"
+            @touchstart="beginSwipe" @touchmove="moveSwipe"
+            @touchend="endSwipe" @touchcancel="cancelSwipe">
+            <text class="label">当前号码</text>
+            <text class="number">{{ phone || '尚未填写' }}</text>
+            <text class="hint">左滑更换号码</text>
+          </view>
+        </view>
+
+        <text class="label">手机号</text>
+        <input class="field" type="number" :maxlength="11" :value="phone"
+          :focus="phoneFocused" placeholder="输入 11 位手机号"
+          @input="onPhoneInput" @blur="phoneFocused = false" />
+        <text v-if="phoneHint" class="error">{{ phoneHint }}</text>
+
+        <text class="label code-label">短信验证码</text>
+        <view class="code-row">
+          <input v-model="code" class="field code-input" type="number" :maxlength="6"
+            placeholder="输入 6 位验证码" />
+          <button class="send-button" :disabled="sendDisabled" @click="onSendTap">
+            {{ sendLabel }}
+          </button>
+        </view>
+        <text v-if="message" class="hint feedback">{{ message }}</text>
+      </view>
+    </scroll-view>
+
+    <view class="footer" :style="footerStyle">
+      <button class="verify-button" @click="verifyCode">确认验证</button>
+    </view>
+  </view>
+</template>
+
+<script setup lang="ts">
+import { computed, reactive, ref } from 'vue'
+import { onPageHide, onPageShow, onReady, onUnload } from '@dcloudio/uni-app'
+import {
+  useCountDown, useDebounce, useDeviceInfo, useRect,
+  useSafeArea, useThrottle, useTouch, useWindowInfo
+} from '@/uni_modules/uview-pro-x'
+
+const CODE = '246810'
+const SEND_DELAY_MS = 2000
+const RESEND_MS = 60_000
+const CODE_TTL_MS = 300_000
+const PHONE_ERROR = '请输入正确的 11 位手机号'
+
+const { windowWidth, windowHeight, statusBarHeight } = useWindowInfo()
+const { bottom } = useSafeArea()
+const { platform, deviceModel, osVersion } = useDeviceInfo()
+const { getRect } = useRect()
+const touch = useTouch()
+const { debounce } = useDebounce(300)
+const { throttle } = useThrottle(500)
+const countdown = useCountDown({ time: 0 })
+
+type Delivery = { resendAt: number; expiresAt: number }
+
+const phone = ref('13800138000')
+const phoneFocused = ref(false)
+const phoneHint = ref('')
+const code = ref('')
+const message = ref('')
+const sending = ref(false)
+const deliveries = reactive(new Map<string, Delivery>())
+let visible = false
+let disposed = false
+let hintRevision = 0
+
+const action = ref<UniElement | null>(null)
+const actionWidth = ref(0)
+const cardOpen = ref(false)
+const dragOffset = ref<number | null>(null)
+let gestureActive = false
+
+const footerStyle = computed(() => ({ paddingBottom: `${12 + bottom.value}px` }))
+const cardStyle = computed(() => ({
+  transform: `translateX(${dragOffset.value ?? restingOffset()}px)`,
+  transitionDuration: dragOffset.value === null ? '180ms' : '0ms'
+}))
+const seconds = computed(() => Math.ceil(countdown.current.value.remainTime / 1000))
+const sendDisabled = computed(() => sending.value || seconds.value > 0)
+const sendLabel = computed(() => {
+  if (sending.value) return '发送中'
+  return seconds.value > 0 ? `${seconds.value} 秒后重发` : '获取验证码'
+})
+
+function restingOffset(): number {
+  return cardOpen.value ? -actionWidth.value : 0
+}
+
+function beginSwipe(event: UniTouchEvent) {
+  if (event.touches.length !== 1 || actionWidth.value <= 0) {
+    cancelSwipe()
+    return
+  }
+  touch.start(event)
+  gestureActive = true
+}
+
+function moveSwipe(event: UniTouchEvent) {
+  if (!gestureActive) return
+  if (event.touches.length !== 1) {
+    cancelSwipe()
+    return
+  }
+  touch.move(event)
+  if (touch.direction.value !== 'horizontal' || touch.skipMove.value) return
+
+  // 横向确认后才接管，竖滑交回滚动容器。
+  event.preventDefault()
+  const left = restingOffset() + touch.deltaX.value
+  dragOffset.value = Math.max(-actionWidth.value, Math.min(0, left))
+}
+
+function endSwipe() {
+  if (!gestureActive) return
+  const offset = dragOffset.value
+  if (offset !== null && Math.abs(offset - restingOffset()) >= actionWidth.value / 4) {
+    cardOpen.value = !cardOpen.value
+  }
+  cancelSwipe()
+}
+
+function cancelSwipe() {
+  if (gestureActive) touch.end()
+  gestureActive = false
+  dragOffset.value = null
+}
+
+function editPhone() {
+  if (!cardOpen.value) return
+  cardOpen.value = false
+  phoneFocused.value = true
+}
+
+function validPhone(value: string): boolean {
+  return /^1[3-9]\d{9}$/.test(value)
+}
+
+function onPhoneInput(event: UniInputEvent) {
+  const value = event.detail.value.trim()
+  if (value === phone.value) return
+
+  phone.value = value
+  code.value = ''
+  phoneHint.value = ''
+  message.value = ''
+  syncCountdown()
+
+  const revision = ++hintRevision
+  debounce(() => {
+    // 只更新当前这次输入，离开页面后等回来再校验。
+    if (visible && revision === hintRevision) updatePhoneHint()
+  }, null)
+}
+
+function updatePhoneHint() {
+  const value = phone.value
+  phoneHint.value = value.length > 0 && !validPhone(value) ? PHONE_ERROR : ''
+}
+
+function remainingMs(value: string): number {
+  const resendAt = deliveries.get(value)?.resendAt ?? 0
+  return Math.max(0, resendAt - Date.now())
+}
+
+function syncCountdown() {
+  if (!visible) return
+  const remaining = remainingMs(phone.value)
+  countdown.reset(remaining)
+  if (remaining > 0) countdown.start()
+}
+
+function onSendTap() {
+  const target = phone.value
+  if (!validPhone(target)) {
+    phoneHint.value = PHONE_ERROR
+    return
+  }
+  if (!visible || sending.value || remainingMs(target) > 0) return
+
+  throttle(() => { void sendCode(target) }, null)
+}
+
+function simulateSend(target: string): Promise<Delivery> {
+  // 本地模拟发码，指定号码用于复现失败。
+  return new Promise((resolve, reject) => {
+    setTimeout(() => {
+      if (target === '13900000000') {
+        reject(new Error('模拟发送失败'))
+        return
+      }
+      const now = Date.now()
+      resolve({ resendAt: now + RESEND_MS, expiresAt: now + CODE_TTL_MS })
+    }, SEND_DELAY_MS)
+  })
+}
+
+async function sendCode(target: string) {
+  sending.value = true
+  message.value = ''
+
+  try {
+    const delivery = await simulateSend(target)
+    if (disposed) return
+    deliveries.set(target, delivery)
+    if (phone.value === target) syncCountdown()
+  } catch {
+    if (!disposed && visible && phone.value === target) {
+      message.value = '发送失败，请重试'
+    }
+  } finally {
+    if (!disposed) sending.value = false
+  }
+}
+
+function verifyCode() {
+  const delivery = deliveries.get(phone.value)
+  if (!delivery || delivery.expiresAt <= Date.now()) {
+    message.value = '请先获取有效验证码'
+    return
+  }
+  if (code.value !== CODE) {
+    message.value = '验证码不正确'
+    return
+  }
+  message.value = '验证成功'
+}
+
+onReady(async () => {
+  const rect = await getRect(action.value)
+  if (disposed) return
+  if (rect) actionWidth.value = rect.width
+
+  console.info('[手机号验证]', {
+    platform: platform.value,
+    model: deviceModel.value || '未知机型',
+    osVersion: osVersion.value,
+    windowWidth: windowWidth.value,
+    windowHeight: windowHeight.value,
+    statusBarHeight: statusBarHeight.value,
+    bottomInset: bottom.value,
+    actionWidth: actionWidth.value
+  })
+})
+
+onPageShow(() => {
+  visible = true
+  updatePhoneHint()
+  syncCountdown()
+})
+
+onPageHide(() => {
+  visible = false
+  hintRevision++
+  cancelSwipe()
+  countdown.pause()
+})
+
+onUnload(() => {
+  disposed = true
+  visible = false
+  hintRevision++
+  cancelSwipe()
+  countdown.pause()
+})
+</script>
+
+<style>
+.page {
+  display: flex;
+  flex: 1;
+  height: 100%;
+  flex-direction: column;
+  background-color: #f3f6fa;
+}
+
+.body {
+  flex: 1;
+  min-height: 0;
+}
+
+.content {
+  display: flex;
+  flex-direction: column;
+  padding: 24px 16px;
+}
+
+.heading {
+  margin-bottom: 20px;
+  color: #17233d;
+  font-size: 25px;
+  font-weight: 700;
+}
+
+.card {
+  position: relative;
+  overflow: hidden;
+  margin-bottom: 24px;
+  border-radius: 12px;
+  background-color: #16604d;
+}
+
+.card-action {
+  display: flex;
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 88px;
+  align-items: center;
+  justify-content: center;
+}
+
+.action-text {
+  color: #ffffff;
+  font-size: 14px;
+}
+
+.card-front {
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+  background-color: #ffffff;
+  transition-property: transform;
+  transition-timing-function: ease-out;
+}
+
+.label {
+  color: #364862;
+  font-size: 14px;
+}
+
+.number {
+  margin-top: 6px;
+  color: #17233d;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.hint {
+  margin-top: 8px;
+  color: #52647b;
+  font-size: 13px;
+}
+
+.code-label {
+  margin-top: 20px;
+}
+
+.field {
+  height: 46px;
+  margin-top: 8px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background-color: #ffffff;
+  color: #17233d;
+  font-size: 16px;
+}
+
+.code-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.code-input {
+  flex: 1;
+  min-width: 0;
+  margin-top: 0;
+}
+
+.send-button {
+  width: 122px;
+  height: 46px;
+  margin: 0 0 0 8px;
+  padding: 0;
+  color: #154874;
+  font-size: 14px;
+  line-height: 46px;
+  background-color: #e3effd;
+}
+
+.feedback {
+  margin-top: 14px;
+}
+
+.error {
+  margin-top: 6px;
+  color: #a32835;
+  font-size: 13px;
+}
+
+.footer {
+  flex-shrink: 0;
+  padding: 10px 16px 12px;
+  background-color: #ffffff;
+  border-top-width: 1px;
+  border-top-style: solid;
+  border-top-color: #e1e7ef;
+}
+
+.verify-button {
+  height: 46px;
+  margin: 0;
+  padding: 0;
+  background-color: #145a87;
+  color: #ffffff;
+  font-size: 16px;
+  line-height: 46px;
+}
+</style>
