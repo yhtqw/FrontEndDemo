@@ -1,0 +1,16 @@
+name: flutter_desktop_toolbox
+description: flutter desktop toolbox
+publish_to: none
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.11.0
+  ffi: ^2.2.0
+
+flutter:
+  uses-material-design: true
